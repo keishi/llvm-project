@@ -33,6 +33,7 @@
 #include "llvm/CodeGen/TargetSubtargetInfo.h"
 #include "llvm/DebugInfo/DWARF/DWARFDataExtractor.h"
 #include "llvm/DebugInfo/DWARF/LowLevel/DWARFExpression.h"
+#include "llvm/IR/AllocationTokenDebugInfo.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/DebugInfoMetadata.h"
 #include "llvm/IR/Function.h"
@@ -1327,6 +1328,62 @@ void DwarfDebug::beginModule(Module *M) {
   }
 }
 
+void DwarfDebug::emitAllocationTokenRecords(const Module &M) {
+  const NamedMDNode *Records = M.getNamedMetadata(AllocationTokenRecordsMD);
+  if (!Records)
+    return;
+
+  SmallPtrSet<const MDNode *, 16> Seen;
+  for (const MDNode *Node : Records->operands()) {
+    if (!Node || !Seen.insert(Node).second)
+      continue;
+    AllocationTokenDebugRecord Record(*Node);
+    DwarfCompileUnit &CU = getOrCreateDwarfCompileUnit(Record.getUnit());
+    DIE &Entry = CU.createAndAddDIE(dwarf::DW_TAG_constant, CU.getUnitDie());
+    CU.addFlag(Entry, dwarf::DW_AT_artificial);
+    // Describe an unnamed compiler-generated constant. There is no debugger
+    // name to index in an accelerator table.
+    CU.addString(Entry, dwarf::DW_AT_description, "allocation token");
+    CU.addUInt(Entry, dwarf::DW_AT_const_value, dwarf::DW_FORM_udata,
+               Record.getToken());
+    auto AddString = [&](StringRef Name, StringRef Value) {
+      DIE &Field = CU.createAndAddDIE(dwarf::DW_TAG_LLVM_annotation, Entry);
+      CU.addString(Field, dwarf::DW_AT_name, Name);
+      CU.addString(Field, dwarf::DW_AT_const_value, Value);
+    };
+    AddString("mode", Record.getMode());
+    DIE &Limit = CU.createAndAddDIE(dwarf::DW_TAG_LLVM_annotation, Entry);
+    CU.addString(Limit, dwarf::DW_AT_name, "max_tokens");
+    CU.addUInt(Limit, dwarf::DW_AT_const_value, dwarf::DW_FORM_udata,
+               Record.getMaximum());
+    if (!Record.getTypeName().empty())
+      AddString("type_name", Record.getTypeName());
+    if (!Record.getFunctionName().empty())
+      AddString("function_name", Record.getFunctionName());
+    if (DIType *Type = Record.getType()) {
+      DIE &Field = CU.createAndAddDIE(dwarf::DW_TAG_LLVM_annotation, Entry);
+      CU.addString(Field, dwarf::DW_AT_name, "allocated_type");
+      CU.addType(Field, Type);
+    }
+    for (const DILocation *Loc = Record.getLocation(); Loc;
+         Loc = Loc->getInlinedAt()) {
+      DIE &Site = CU.createAndAddDIE(dwarf::DW_TAG_LLVM_annotation, Entry);
+      CU.addString(Site, dwarf::DW_AT_name, "alloc_token_location");
+      CU.addSourceLine(Site, Loc->getLine(), Loc->getColumn(),
+                       Loc->getScope()->getFile());
+      // Merged locations can have line zero while retaining a known file.
+      // addSourceLine omits all source attributes for that case.
+      if (!Loc->getLine())
+        if (const DIFile *File = Loc->getScope()->getFile())
+          CU.addUInt(Site, dwarf::DW_AT_decl_file, std::nullopt,
+                     CU.getOrCreateSourceID(File));
+      if (unsigned Disc = Loc->getDiscriminator())
+        CU.addUInt(Site, dwarf::DW_AT_GNU_discriminator, dwarf::DW_FORM_udata,
+                   Disc);
+    }
+  }
+}
+
 void DwarfDebug::finishEntityDefinitions() {
   for (const auto &Entity : ConcreteEntities) {
     DIE *Die = Entity->getDIE();
@@ -1593,6 +1650,8 @@ void DwarfDebug::endModule() {
   // conditionalized on the presence of the llvm.dbg.cu metadata node)
   if (!Asm || !Asm->hasDebugInfo())
     return;
+
+  emitAllocationTokenRecords(*M);
 
   // Finalize the debug info for the module.
   finalizeModuleInfo();

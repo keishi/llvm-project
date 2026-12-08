@@ -2338,3 +2338,82 @@ Improving LLVM's CodeView support is a process of finding interesting type
 records, constructing a C++ test case that makes MSVC emit those records,
 dumping the records, understanding them, and then generating equivalent records
 in LLVM's backend.
+
+## Allocation-token mapping records (experimental)
+
+`llvm.dbg.alloc_token.records` stores build-time mappings from allocation token
+IDs to the types and source locations that produced them. It is optional debug
+information: full debug stripping (`-strip-debug`) and conversion to
+line-tables-only debug information remove `llvm.dbg.alloc_token.records`,
+`llvm.dbg.alloc_token.enabled`, and `!dbg.alloc_token.type` attachments so
+later passes cannot regenerate records. These roots participate in normal IR
+linking and ThinLTO metadata import. Dead-debug stripping keeps compile units
+reachable from emitted records (owners, type scopes, and inline locations) and
+prunes dead compile units from `llvm.dbg.alloc_token.enabled`. Records remain
+valid even if later optimizations eliminate the allocation.
+
+`AllocationTokenDebugRecord` in `llvm/IR/AllocationTokenDebugInfo.h` provides
+construction, validation, and accessors for each uniqued 8-operand tuple:
+
+```llvm
+!llvm.dbg.alloc_token.records = !{!0}
+!0 = !{!cu, i64 42, !"typefunchash", i64 256, !"Item", !"create", !loc, !ty}
+```
+
+Operands, in order:
+
+1. Owning full-debug `DICompileUnit`.
+2. Assigned unsigned 64-bit allocation token (`i64`).
+3. Canonical mode name: `typehash`, `typehashpointersplit`, `typefunchash`,
+   `typefunchashpointersplit`, `increment`, or `random`.
+4. Resolved nonzero unsigned 64-bit token limit (configured limit, or target
+   `SIZE_MAX` for the default, before mode-specific rounding).
+5. Inferred type-name string, or empty if inference failed.
+6. Function-name input to token calculation, or empty when unused.
+7. `DILocation` (with its `inlinedAt` chain from the allocation site out to
+   inline callers), or null when unavailable or omitted.
+8. Allocated `DIType`, or null when unavailable. Frontends supply this via
+   transient `!dbg.alloc_token.type` metadata (`MD_dbg_alloc_token_type`) on
+   allocation calls and `llvm.alloc.token.id` intrinsics. Wrapper inlining,
+   `realloc(null, n)` simplification, and DSE `malloc` + `memset(0)` to
+   `calloc` folding propagate it alongside `!alloc_token`; `combineMetadata`
+   keeps it when merged calls agree on the debug type and type name and clears
+   it otherwise. `AllocTokenPass` consumes it and strips it from replaced,
+   rejected, and uninstrumented calls.
+
+In `typehash` and `typehashpointersplit` modes, records with a nonempty type
+name omit `Location` so repeated allocations of the same type collapse into a
+single CU-owned record; failed inference keeps `Location`. In `typefunchash`,
+`typefunchashpointersplit`, `increment`, and `random` modes, records keep both
+`Location` and any available `DIType`.
+
+`llvm.dbg.alloc_token.enabled` holds one-operand tuples `!{!cu}` for full-debug
+compile units that opted into recording. Recording ownership follows the
+containing function when `AllocTokenPass` runs, after inlining: an allocation
+inlined from a disabled CU into an enabled function is recorded under the
+caller's CU, while an allocation inlined into a disabled function is not
+recorded. The instruction's `DILocation` still reflects its origin, and
+`!dbg.alloc_token.type` crosses CU boundaries when the callee CU also emitted
+it or when an allocation wrapper inherits metadata from an enabled caller.
+
+`AllocTokenPass` computes each token once and records it only when replacement
+succeeds (or when lowering `llvm.alloc.token.id`). Rejected calls keep existing
+token-generation behavior, including `increment`/`random` sequence advancement,
+without emitting a record. Compile-time constant tokens are not recorded by
+this pass.
+
+`increment` and `random` records capture the assigned value for that pass
+instance; sequences can repeat across modules or wrap at the token limit.
+Consumers must match mappings to the same build and keep all candidates for a
+token. Record collection deduplicates identical uniqued tuples (not token IDs)
+in insertion order, and the DWARF writer also deduplicates repeated references
+to the same tuple within an output module.
+
+In DWARF, each record is emitted at `DwarfDebug::endModule()` as an unnamed
+artificial `DW_TAG_constant` directly under its owning CU, with
+`DW_AT_description ("allocation token")` and an unsigned `DW_FORM_udata`
+`DW_AT_const_value`. `DW_TAG_LLVM_annotation` children carry `mode`,
+`max_tokens`, and optional `type_name`, `function_name`, `allocated_type`
+(`DW_AT_type`), and ordered `alloc_token_location` entries (`DW_AT_decl_file`,
+`DW_AT_decl_line`, `DW_AT_decl_column`, and `DW_AT_GNU_discriminator` when
+nonzero).

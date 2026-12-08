@@ -646,6 +646,9 @@ private:
   /// DW_AT_addr_base, and DW_AT_GNU_ranges_base instead of DW_AT_rnglists_base.
   DwarfCompileUnit &constructSkeletonCU(const DwarfCompileUnit &CU);
 
+  /// Emit the CU-owned allocation-token debug records.
+  void emitAllocationTokenRecords(const Module &M);
+
   /// Emit the debug info dwo section.
   void emitDebugInfoDWO();
 

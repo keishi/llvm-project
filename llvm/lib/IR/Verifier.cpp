@@ -62,6 +62,7 @@
 #include "llvm/ADT/StringRef.h"
 #include "llvm/ADT/Twine.h"
 #include "llvm/BinaryFormat/Dwarf.h"
+#include "llvm/IR/AllocationTokenDebugInfo.h"
 #include "llvm/IR/Argument.h"
 #include "llvm/IR/AttributeMask.h"
 #include "llvm/IR/Attributes.h"
@@ -969,7 +970,9 @@ void Verifier::visitNamedMDNode(const NamedMDNode &NMD) {
   // There used to be various other llvm.dbg.* nodes, but we don't support
   // upgrading them and we want to reserve the namespace for future uses.
   if (NMD.getName().starts_with("llvm.dbg."))
-    CheckDI(NMD.getName() == "llvm.dbg.cu",
+    CheckDI(NMD.getName() == "llvm.dbg.cu" ||
+                NMD.getName() == AllocationTokenRecordsMD ||
+                NMD.getName() == AllocationTokenEnabledMD,
             "unrecognized named metadata node in the llvm.dbg namespace", &NMD);
   for (const MDNode *MD : NMD.operands()) {
     if (NMD.getName() == "llvm.dbg.cu")
@@ -977,6 +980,19 @@ void Verifier::visitNamedMDNode(const NamedMDNode &NMD) {
 
     if (!MD)
       continue;
+
+    if (NMD.getName() == AllocationTokenRecordsMD) {
+      StringRef Error = AllocationTokenDebugRecord::getError(*MD);
+      CheckDI(Error.empty(),
+              Twine("invalid allocation-token debug record: ") + Error, MD);
+    }
+    if (NMD.getName() == AllocationTokenEnabledMD) {
+      const auto *CU = MD->getNumOperands() == 1
+                           ? dyn_cast_or_null<DICompileUnit>(MD->getOperand(0))
+                           : nullptr;
+      CheckDI(CU && CU->getEmissionKind() == DICompileUnit::FullDebug,
+              "invalid allocation-token compile-unit marker", MD);
+    }
 
     visitMDNode(*MD, AreDebugLocsAllowed::Yes);
   }
@@ -6436,6 +6452,12 @@ void Verifier::visitInstruction(Instruction &I) {
       break;
     case LLVMContext::MD_alloc_token:
       visitAllocTokenMetadata(I, MD);
+      break;
+    case LLVMContext::MD_dbg_alloc_token_type:
+      CheckDI(isa<CallBase>(I),
+              "!dbg.alloc_token.type should only exist on calls", &I, MD);
+      CheckDI(isa<DIType>(MD),
+              "!dbg.alloc_token.type must reference a debug type", &I, MD);
       break;
     case LLVMContext::MD_inline_history:
       visitInlineHistoryMetadata(I, MD);

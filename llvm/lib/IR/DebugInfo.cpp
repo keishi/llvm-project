@@ -20,6 +20,7 @@
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringRef.h"
+#include "llvm/IR/AllocationTokenDebugInfo.h"
 #include "llvm/IR/BasicBlock.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/DIBuilder.h"
@@ -229,6 +230,10 @@ void DebugInfoFinder::processInstruction(const Module &M,
 
   if (auto DbgLoc = I.getDebugLoc())
     processLocation(M, DbgLoc.get());
+
+  if (auto *AllocTy = dyn_cast_or_null<DIType>(
+          I.getMetadata(LLVMContext::MD_dbg_alloc_token_type)))
+    processType(AllocTy);
 
   for (const DbgRecord &DPR : I.getDbgRecordRange())
     processDbgRecord(M, DPR);
@@ -708,6 +713,10 @@ bool llvm::stripDebugInfo(Function &F) {
       if (I.hasMetadataOtherThanDebugLoc()) {
         // Heapallocsites point into the DIType system.
         I.setMetadata("heapallocsite", nullptr);
+        if (I.getMetadata(LLVMContext::MD_dbg_alloc_token_type)) {
+          I.setMetadata(LLVMContext::MD_dbg_alloc_token_type, nullptr);
+          Changed = true;
+        }
         // DIAssignID are debug info metadata primitives.
         I.setMetadata(LLVMContext::MD_DIAssignID, nullptr);
         // Call targets point to DISubprograms.
@@ -983,6 +992,13 @@ bool llvm::stripNonLineTableDebugInfo(Module &M) {
     // Specifically keep dbg.cu around.
     if (NMD->getName() == "llvm.dbg.cu")
       continue;
+    // These records and opt-in markers require full debug info. Drop the
+    // roots before remapping, which may otherwise change nullable tuples.
+    if (NMD->getName() == AllocationTokenRecordsMD ||
+        NMD->getName() == AllocationTokenEnabledMD) {
+      M.eraseNamedMetadata(NMD);
+      Changed = true;
+    }
   }
 
   // Drop all dbg attachments from global variables.
@@ -1039,6 +1055,10 @@ bool llvm::stripNonLineTableDebugInfo(Module &M) {
         // DISubprogram.
         if (I.hasMetadataOtherThanDebugLoc()) {
           I.setMetadata("heapallocsite", nullptr);
+          if (I.getMetadata(LLVMContext::MD_dbg_alloc_token_type)) {
+            I.setMetadata(LLVMContext::MD_dbg_alloc_token_type, nullptr);
+            Changed = true;
+          }
           I.setMetadata(LLVMContext::MD_call_target, nullptr);
         }
 

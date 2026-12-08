@@ -2337,6 +2337,10 @@ bool DSEState::tryFoldIntoCalloc(MemoryDef *Def, const Value *DefUO) {
 
   if (MDNode *MD = Malloc->getMetadata(LLVMContext::MD_alloc_token))
     cast<Instruction>(Calloc)->setMetadata(LLVMContext::MD_alloc_token, MD);
+  if (MDNode *TypeMD =
+          Malloc->getMetadata(LLVMContext::MD_dbg_alloc_token_type))
+    cast<Instruction>(Calloc)->setMetadata(LLVMContext::MD_dbg_alloc_token_type,
+                                           TypeMD);
 
   MemorySSAUpdater Updater(&MSSA);
   auto *NewAccess = Updater.createMemoryAccessAfter(cast<Instruction>(Calloc),

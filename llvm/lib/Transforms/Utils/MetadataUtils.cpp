@@ -192,6 +192,8 @@ static void combineMetadata(Instruction *K, const Instruction *J,
                             bool DoesKMove, bool AAOnly = false) {
   SmallVector<std::pair<unsigned, MDNode *>, 4> Metadata;
   K->getAllMetadataOtherThanDebugLoc(Metadata);
+  MDNode *KOrigAllocToken = nullptr;
+  MDNode *KAllocTokenType = nullptr;
   for (const auto &MD : Metadata) {
     unsigned Kind = MD.first;
     MDNode *JMD = J->getMetadata(Kind);
@@ -317,10 +319,33 @@ static void combineMetadata(Instruction *K, const Instruction *J,
                                          MDNode::toCaptureComponents(KMD)));
       break;
     case LLVMContext::MD_alloc_token:
+      KOrigAllocToken = KMD;
       if (!AAOnly && KMD != JMD)
         K->setMetadata(Kind, MDNode::getMergedAllocTokenMetadata(KMD, JMD));
       break;
+    case LLVMContext::MD_dbg_alloc_token_type:
+      KAllocTokenType = KMD;
+      break;
     }
+  }
+
+  // Preserve !dbg.alloc_token.type only when both instructions agree on the
+  // debug type and !alloc_token was not dropped or merged across distinct
+  // type names.
+  if (!AAOnly && KAllocTokenType) {
+    MDNode *JType = J->getMetadata(LLVMContext::MD_dbg_alloc_token_type);
+    MDNode *JAllocToken = J->getMetadata(LLVMContext::MD_alloc_token);
+    MDNode *MergedAllocToken = K->getMetadata(LLVMContext::MD_alloc_token);
+    bool CompatibleToken =
+        (!KOrigAllocToken && !JAllocToken) ||
+        (KOrigAllocToken && JAllocToken && MergedAllocToken &&
+         KOrigAllocToken->getNumOperands() >= 2 &&
+         JAllocToken->getNumOperands() >= 2 &&
+         MergedAllocToken->getNumOperands() >= 2 &&
+         MergedAllocToken->getOperand(0) == KOrigAllocToken->getOperand(0) &&
+         MergedAllocToken->getOperand(0) == JAllocToken->getOperand(0));
+    if (KAllocTokenType != JType || !CompatibleToken)
+      K->setMetadata(LLVMContext::MD_dbg_alloc_token_type, nullptr);
   }
 
   // Merge MMRAs.

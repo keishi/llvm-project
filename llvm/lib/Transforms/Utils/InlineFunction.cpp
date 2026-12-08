@@ -1002,6 +1002,9 @@ propagateAllocTokenMetadata(Function *CalledFunc, CallBase &CB,
         continue;
     }
     ClonedCall->setMetadata(LLVMContext::MD_alloc_token, AllocTokenMD);
+    ClonedCall->setMetadata(
+        LLVMContext::MD_dbg_alloc_token_type,
+        CB.getMetadata(LLVMContext::MD_dbg_alloc_token_type));
   }
 }
 

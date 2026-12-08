@@ -24,6 +24,7 @@
 
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
+#include "llvm/IR/AllocationTokenDebugInfo.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/DebugInfo.h"
 #include "llvm/IR/DerivedTypes.h"
@@ -217,6 +218,25 @@ static bool stripDeadDebugInfoImpl(Module &M) {
   auto FoundCUs = LiveCUFinder.compile_units();
   LiveCUs.insert(FoundCUs.begin(), FoundCUs.end());
 
+  // Emitted token mappings outlive the allocations they describe. Keep every
+  // CU reachable from their owners, allocated types, and inline scopes.
+  if (NamedMDNode *Records = M.getNamedMetadata(AllocationTokenRecordsMD)) {
+    SmallVector<MDNode *, 16> Worklist(Records->op_begin(), Records->op_end());
+    SmallPtrSet<MDNode *, 32> Visited;
+    while (!Worklist.empty()) {
+      MDNode *Node = Worklist.pop_back_val();
+      if (!Node || !Visited.insert(Node).second)
+        continue;
+      if (auto *CU = dyn_cast<DICompileUnit>(Node)) {
+        LiveCUs.insert(CU);
+        continue;
+      }
+      for (const MDOperand &Operand : Node->operands())
+        if (auto *Child = dyn_cast_or_null<MDNode>(Operand))
+          Worklist.push_back(Child);
+    }
+  }
+
   bool HasDeadCUs = false;
   for (DICompileUnit *DIC : F.compile_units()) {
     // Create our live global variable list.
@@ -262,6 +282,32 @@ static bool stripDeadDebugInfoImpl(Module &M) {
         NMD->addOperand(CU);
     }
     Changed = true;
+  }
+
+  // Prune dead CUs from allocation-token opt-in markers rather than pinning
+  // otherwise dead CUs alive.
+  if (NamedMDNode *Enabled = M.getNamedMetadata(AllocationTokenEnabledMD)) {
+    SmallVector<MDNode *, 4> LiveMarkers;
+    bool Pruned = false;
+    for (MDNode *Marker : Enabled->operands()) {
+      auto *CU = (Marker && Marker->getNumOperands() == 1)
+                     ? dyn_cast_or_null<DICompileUnit>(Marker->getOperand(0))
+                     : nullptr;
+      if (CU && LiveCUs.count(CU))
+        LiveMarkers.push_back(Marker);
+      else
+        Pruned = true;
+    }
+    if (Pruned) {
+      if (LiveMarkers.empty()) {
+        M.eraseNamedMetadata(Enabled);
+      } else {
+        Enabled->clearOperands();
+        for (MDNode *Marker : LiveMarkers)
+          Enabled->addOperand(Marker);
+      }
+      Changed = true;
+    }
   }
 
   return Changed;

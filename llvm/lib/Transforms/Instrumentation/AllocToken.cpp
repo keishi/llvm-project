@@ -14,6 +14,8 @@
 #include "llvm/Transforms/Instrumentation/AllocToken.h"
 #include "InstrumentationOptions.h"
 #include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/STLFunctionalExtras.h"
+#include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/Statistic.h"
 #include "llvm/ADT/StringExtras.h"
@@ -21,9 +23,11 @@
 #include "llvm/Analysis/MemoryBuiltins.h"
 #include "llvm/Analysis/OptimizationRemarkEmitter.h"
 #include "llvm/Analysis/TargetLibraryInfo.h"
+#include "llvm/IR/AllocationTokenDebugInfo.h"
 #include "llvm/IR/Analysis.h"
 #include "llvm/IR/Attributes.h"
 #include "llvm/IR/Constants.h"
+#include "llvm/IR/DebugInfoMetadata.h"
 #include "llvm/IR/DerivedTypes.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/GlobalValue.h"
@@ -286,6 +290,16 @@ public:
                                      CLOpts.alloc_token_fallback, Options.Mode);
       break;
     }
+    if (NamedMDNode *Enabled = M.getNamedMetadata(AllocationTokenEnabledMD))
+      for (const MDNode *Node : Enabled->operands())
+        if (Node && Node->getNumOperands() == 1)
+          if (const auto *CU =
+                  dyn_cast_or_null<DICompileUnit>(Node->getOperand(0)))
+            EnabledCompileUnits.insert(CU);
+    if (NamedMDNode *Records = M.getNamedMetadata(AllocationTokenRecordsMD))
+      for (MDNode *Node : Records->operands())
+        if (Node)
+          AllocationSites.insert(Node);
   }
 
   bool instrumentFunction(Function &F);
@@ -307,6 +321,17 @@ private:
                              OptimizationRemarkEmitter &ORE,
                              const TargetLibraryInfo &TLI);
 
+  /// Generate once and record only when the consumer can use the token.
+  uint64_t generateAndRecordToken(const CallBase &CB,
+                                  OptimizationRemarkEmitter &ORE,
+                                  function_ref<bool(uint64_t)> Prepare);
+
+  void recordAllocationSite(const CallBase &CB, uint64_t TokenID);
+
+  uint64_t getMaxTokens() const {
+    return Options.MaxTokens ? Options.MaxTokens : IntPtrTy->getBitMask();
+  }
+
   /// Return replacement function for a LibFunc that takes a token ID.
   FunctionCallee getTokenAllocFunction(const CallBase &CB, uint64_t TokenID,
                                        LibFunc OriginalFunc);
@@ -324,6 +349,9 @@ private:
   Module &Mod;
   IntegerType *IntPtrTy = Mod.getDataLayout().getIntPtrType(Mod.getContext());
   FunctionAnalysisManager &FAM;
+  SmallPtrSet<const DICompileUnit *, 4> EnabledCompileUnits;
+  // Uniqued metadata nodes deduplicate complete records, not token IDs.
+  SmallPtrSet<MDNode *, 16> AllocationSites;
   // Cache for replacement functions.
   DenseMap<std::pair<LibFunc, uint64_t>, FunctionCallee> TokenAllocFunctions;
   // Selected mode.
@@ -352,6 +380,8 @@ bool AllocToken::instrumentFunction(Function &F) {
   const TargetLibraryInfo *TLI =
       InstrumentFunction ? &FAM.getResult<TargetLibraryAnalysis>(F) : nullptr;
 
+  bool StrippedMetadata = false;
+
   // Collect all allocation calls to avoid iterator invalidation.
   for (Instruction &I : instructions(F)) {
     // Collect all alloc_token_* intrinsics.
@@ -361,25 +391,36 @@ bool AllocToken::instrumentFunction(Function &F) {
       continue;
     }
 
-    if (!InstrumentFunction)
-      continue;
-
     auto *CB = dyn_cast<CallBase>(&I);
     if (!CB)
       continue;
-    if (std::optional<LibFunc> Func = shouldInstrumentCall(*CB, *TLI))
-      AllocCalls.emplace_back(CB, Func.value());
+    if (InstrumentFunction) {
+      if (std::optional<LibFunc> Func = shouldInstrumentCall(*CB, *TLI)) {
+        AllocCalls.emplace_back(CB, Func.value());
+        continue;
+      }
+    }
+    if (CB->getMetadata(LLVMContext::MD_dbg_alloc_token_type)) {
+      CB->setMetadata(LLVMContext::MD_dbg_alloc_token_type, nullptr);
+      StrippedMetadata = true;
+    }
   }
 
   // Return early to avoid unnecessarily instantiating the ORE.
   if (AllocCalls.empty() && IntrinsicInsts.empty())
-    return false;
+    return StrippedMetadata;
 
   auto &ORE = FAM.getResult<OptimizationRemarkEmitterAnalysis>(F);
   bool Modified = false;
 
-  for (auto &[CB, Func] : AllocCalls)
-    Modified |= replaceAllocationCall(CB, Func, ORE, *TLI);
+  for (auto &[CB, Func] : AllocCalls) {
+    bool HadTypeMD =
+        CB->getMetadata(LLVMContext::MD_dbg_alloc_token_type) != nullptr;
+    if (replaceAllocationCall(CB, Func, ORE, *TLI))
+      Modified = true;
+    else if (HadTypeMD)
+      StrippedMetadata = true;
+  }
 
   for (auto *II : IntrinsicInsts) {
     replaceIntrinsicInst(II, ORE);
@@ -389,7 +430,7 @@ bool AllocToken::instrumentFunction(Function &F) {
   if (Modified)
     NumFunctionsModified++;
 
-  return Modified;
+  return Modified || StrippedMetadata;
 }
 
 std::optional<LibFunc>
@@ -483,19 +524,72 @@ bool AllocToken::ignoreInstrumentableLibFunc(LibFunc Func) {
   }
 }
 
+uint64_t
+AllocToken::generateAndRecordToken(const CallBase &CB,
+                                   OptimizationRemarkEmitter &ORE,
+                                   function_ref<bool(uint64_t)> Prepare) {
+  uint64_t TokenID = getToken(CB, ORE);
+  if (Prepare(TokenID))
+    recordAllocationSite(CB, TokenID);
+  return TokenID;
+}
+
+void AllocToken::recordAllocationSite(const CallBase &CB, uint64_t TokenID) {
+  const DISubprogram *SP = CB.getFunction()->getSubprogram();
+  if (!SP || !SP->getUnit() ||
+      SP->getUnit()->getEmissionKind() != DICompileUnit::FullDebug ||
+      !EnabledCompileUnits.contains(SP->getUnit()))
+    return;
+
+  const bool IsTypeOnlyMode = Options.Mode == TokenMode::TypeHash ||
+                              Options.Mode == TokenMode::TypeHashPointerSplit;
+  const bool IsFuncMode = Options.Mode == TokenMode::TypeFuncHash ||
+                          Options.Mode == TokenMode::TypeFuncHashPointerSplit;
+
+  StringRef TypeName, FunctionName;
+  if (auto *MD = getAllocTokenMetadata(CB)) {
+    TypeName = cast<MDString>(MD->getOperand(0))->getString();
+    if (IsFuncMode && MD->getNumOperands() == 3)
+      FunctionName = cast<MDString>(MD->getOperand(2))->getString();
+  }
+
+  DIType *AllocatedType = TypeName.empty()
+                              ? nullptr
+                              : dyn_cast_or_null<DIType>(CB.getMetadata(
+                                    LLVMContext::MD_dbg_alloc_token_type));
+  // In type-only modes, when type inference succeeded, the token depends only
+  // on the type. Omit per-site locations so repeated allocations of the same
+  // type share a single CU-owned mapping.
+  DILocation *Loc =
+      (IsTypeOnlyMode && !TypeName.empty()) ? nullptr : CB.getDebugLoc().get();
+
+  MDNode *Record = AllocationTokenDebugRecord::get(
+      SP->getUnit(), TokenID, Options.Mode, getMaxTokens(), TypeName,
+      FunctionName, Loc, AllocatedType);
+  if (AllocationSites.insert(Record).second)
+    Mod.getOrInsertNamedMetadata(AllocationTokenRecordsMD)->addOperand(Record);
+}
+
 bool AllocToken::replaceAllocationCall(CallBase *CB, LibFunc Func,
                                        OptimizationRemarkEmitter &ORE,
                                        const TargetLibraryInfo &TLI) {
-  uint64_t TokenID = getToken(*CB, ORE);
-
-  FunctionCallee TokenAlloc = getTokenAllocFunction(*CB, TokenID, Func);
-  if (!TokenAlloc)
+  FunctionCallee TokenAlloc;
+  // Preparing the replacement may fail. Still generate the token, preserving
+  // Increment/Random sequences, but record only values instrumentation uses.
+  uint64_t TokenID = generateAndRecordToken(*CB, ORE, [&](uint64_t Token) {
+    TokenAlloc = getTokenAllocFunction(*CB, Token, Func);
+    return bool(TokenAlloc);
+  });
+  if (!TokenAlloc) {
+    CB->setMetadata(LLVMContext::MD_dbg_alloc_token_type, nullptr);
     return false;
+  }
   NumAllocationsInstrumented++;
 
   if (Options.FastABI) {
     assert(TokenAlloc.getFunctionType()->getNumParams() == CB->arg_size());
     CB->setCalledFunction(TokenAlloc);
+    CB->setMetadata(LLVMContext::MD_dbg_alloc_token_type, nullptr);
     return true;
   }
 
@@ -520,6 +614,7 @@ bool AllocToken::replaceAllocationCall(CallBase *CB, LibFunc Func,
   }
   NewCall->setCallingConv(CB->getCallingConv());
   NewCall->copyMetadata(*CB);
+  NewCall->setMetadata(LLVMContext::MD_dbg_alloc_token_type, nullptr);
   NewCall->setAttributes(CB->getAttributes());
 
   // Replace all uses and delete the old call.
@@ -568,7 +663,8 @@ void AllocToken::replaceIntrinsicInst(IntrinsicInst *II,
                                       OptimizationRemarkEmitter &ORE) {
   assert(II->getIntrinsicID() == Intrinsic::alloc_token_id);
 
-  uint64_t TokenID = getToken(*II, ORE);
+  uint64_t TokenID =
+      generateAndRecordToken(*II, ORE, [](uint64_t) { return true; });
   Value *V = ConstantInt::get(IntPtrTy, TokenID);
   II->replaceAllUsesWith(V);
   II->eraseFromParent();
