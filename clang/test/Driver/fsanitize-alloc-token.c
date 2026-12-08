@@ -38,6 +38,12 @@
 // RUN: %clang --target=x86_64-linux-gnu -fsanitize=alloc-token -fsanitize-alloc-token-extended -fno-sanitize-alloc-token-extended %s -### 2>&1 | FileCheck -check-prefix=CHECK-NOEXTENDED %s
 // CHECK-NOEXTENDED-NOT: "-fsanitize-alloc-token-extended"
 
+// RUN: %clang --target=x86_64-linux-gnu -falloc-token-emit-debug-info %s -### 2>&1 | FileCheck -check-prefix=CHECK-EMIT-DEBUG-INFO %s
+// CHECK-EMIT-DEBUG-INFO: "-falloc-token-emit-debug-info"
+// RUN: %clang --target=x86_64-linux-gnu -falloc-token-emit-debug-info -fno-alloc-token-emit-debug-info %s -### 2>&1 | FileCheck -check-prefix=CHECK-NO-EMIT-DEBUG-INFO %s
+// CHECK-NO-EMIT-DEBUG-INFO-NOT: "-falloc-token-emit-debug-info"
+// RUN: %clang --target=x86_64-linux-gnu -fno-alloc-token-emit-debug-info -falloc-token-emit-debug-info %s -### 2>&1 | FileCheck -check-prefix=CHECK-EMIT-DEBUG-INFO %s
+
 // RUN: %clang --target=x86_64-linux-gnu -falloc-token-max=0 -falloc-token-max=42 %s -### 2>&1 | FileCheck -check-prefix=CHECK-MAX %s
 // CHECK-MAX: "-falloc-token-max=42"
 // RUN: not %clang --target=x86_64-linux-gnu -fsanitize=alloc-token -falloc-token-max=-1 %s 2>&1 | FileCheck -check-prefix=CHECK-INVALID-MAX %s

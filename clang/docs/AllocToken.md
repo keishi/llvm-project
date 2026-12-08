@@ -235,3 +235,54 @@ can be used for this purpose.
 // Code specific to -fsanitize=alloc-token builds
 #endif
 ```
+
+## Recording Token Mappings in Debug Info
+
+To record allocation token mappings in DWARF for offline lookup, compile with
+`-falloc-token-emit-debug-info` and full debug information (`-g`):
+
+```console
+% clang++ -g -fsanitize=alloc-token -falloc-token-emit-debug-info -c example.cc
+% llvm-dwarfdump example.o
+```
+
+Mappings are recorded when the AllocToken pass instruments an allocation call
+or lowers a runtime `llvm.alloc.token.id` intrinsic (from
+`__builtin_infer_alloc_token`). Types used only on the stack or in globals are
+not recorded, rejected calls are not recorded, and tokens evaluated as
+compile-time constants are not recorded. The flag alone does not enable
+allocation instrumentation, though it still records runtime
+`llvm.alloc.token.id` intrinsics.
+
+When type inference succeeds, each record carries a `DW_AT_type` reference to
+the canonical unqualified debug type (providing size and declaration location
+under normal ODR type uniquing, without modifying type DIEs).
+
+- In `typehash` and `typehashpointersplit` modes, repeated allocations of the
+  same inferred type share a single CU-owned record without per-site locations;
+  allocations with failed type inference keep their source locations.
+- In `typefunchash`, `typefunchashpointersplit`, `increment`, and `random`
+  modes, records keep both the allocated debug type (when available) and source
+  locations with inline chains.
+
+Note: Recording is controlled by the containing function's compile unit when
+the AllocToken pass runs, after inlining. An allocation inlined from a disabled
+CU into an enabled function is recorded under the caller's CU, and an
+allocation inlined into a disabled function is not recorded. Allocated debug
+type metadata crosses CU boundaries when the callee CU also passed
+`-falloc-token-emit-debug-info`, or when an inlined allocation wrapper inherits
+metadata from an enabled caller. Later optimizations may still eliminate an
+allocation after its mapping is recorded.
+
+Mappings are emitted as unnamed artificial `DW_TAG_constant` entries directly
+under the compile unit (`DW_AT_description ("allocation token")`). This
+encoding is experimental. Full debug stripping and line-tables-only conversion
+remove the mappings and opt-in markers; CodeView emission is not supported (the
+flag has no effect when emitting only CodeView debug info).
+
+Lookup tools must use debug info from the matching build and retain all
+candidates for a token, since different types or call sites can share a token
+(and `increment`/`random` sequences can repeat across compilation units or
+change with LTO). See
+[Source Level Debugging](https://llvm.org/docs/SourceLevelDebugging.html#allocation-token-mapping-records-experimental)
+for the LLVM IR and DWARF record format.

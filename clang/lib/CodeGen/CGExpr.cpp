@@ -1391,23 +1391,37 @@ llvm::MDNode *CodeGenFunction::buildAllocToken(QualType AllocType) {
   return llvm::MDNode::get(CGM.getLLVMContext(), Ops);
 }
 
-void CodeGenFunction::EmitAllocToken(llvm::CallBase *CB, QualType AllocType) {
-  assert(SanOpts.has(SanitizerKind::AllocToken) &&
-         "Only needed with -fsanitize=alloc-token");
-  CB->setMetadata(llvm::LLVMContext::MD_alloc_token,
-                  buildAllocToken(AllocType));
+void CodeGenFunction::emitAllocTokenDebugType(llvm::CallBase *CB,
+                                              llvm::MDNode *AllocTokenMD,
+                                              QualType AllocType,
+                                              SourceLocation Loc) {
+  if (AllocTokenMD && AllocTokenMD->getNumOperands() > 0 &&
+      !cast<llvm::MDString>(AllocTokenMD->getOperand(0))->getString().empty())
+    if (auto *DI = getDebugInfo())
+      DI->addAllocTokenTypeMetadata(CB, AllocType, Loc);
 }
 
-llvm::MDNode *CodeGenFunction::buildAllocToken(const CallExpr *E) {
-  return buildAllocToken(
-      infer_alloc::inferPossibleType(E, getContext(), CurCast));
+void CodeGenFunction::EmitAllocToken(llvm::CallBase *CB, QualType AllocType,
+                                     SourceLocation Loc) {
+  assert(SanOpts.has(SanitizerKind::AllocToken) &&
+         "Only needed with -fsanitize=alloc-token");
+  if (llvm::MDNode *MDN = buildAllocToken(AllocType)) {
+    CB->setMetadata(llvm::LLVMContext::MD_alloc_token, MDN);
+    emitAllocTokenDebugType(CB, MDN, AllocType, Loc);
+  }
+}
+
+llvm::MDNode *CodeGenFunction::buildAllocToken(const CallExpr *E,
+                                               QualType *OutAllocType) {
+  QualType AllocType = infer_alloc::inferPossibleType(E, getContext(), CurCast);
+  if (OutAllocType)
+    *OutAllocType = AllocType;
+  return buildAllocToken(AllocType);
 }
 
 void CodeGenFunction::EmitAllocToken(llvm::CallBase *CB, const CallExpr *E) {
-  assert(SanOpts.has(SanitizerKind::AllocToken) &&
-         "Only needed with -fsanitize=alloc-token");
-  if (llvm::MDNode *MDN = buildAllocToken(E))
-    CB->setMetadata(llvm::LLVMContext::MD_alloc_token, MDN);
+  EmitAllocToken(CB, infer_alloc::inferPossibleType(E, getContext(), CurCast),
+                 E->getExprLoc());
 }
 
 CodeGenFunction::ComplexPairTy CodeGenFunction::

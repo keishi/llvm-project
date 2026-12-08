@@ -669,6 +669,11 @@ public:
   void addHeapAllocSiteMetadata(llvm::CallBase *CallSite, QualType AllocatedTy,
                                 SourceLocation Loc);
 
+  /// Add transient allocation-token debug type metadata to an allocation call
+  /// or token intrinsic when -falloc-token-emit-debug-info is enabled.
+  void addAllocTokenTypeMetadata(llvm::CallBase *CallSite, QualType AllocatedTy,
+                                 SourceLocation Loc);
+
   void completeType(const EnumDecl *ED);
   void completeType(const RecordDecl *RD);
   void completeRequiredType(const RecordDecl *RD);

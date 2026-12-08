@@ -3129,6 +3129,13 @@ def falloc_token_mode_EQ : Joined<["-"], "falloc-token-mode=">,
   Group<f_Group>, Visibility<[CC1Option]>,
   HelpText<"Set the allocation token mode (experimental)">;
 
+defm alloc_token_emit_debug_info : BoolFOption<"alloc-token-emit-debug-info",
+  CodeGenOpts<"AllocTokenEmitDebugInfo">, DefaultFalse,
+  PosFlag<SetTrue, [], [ClangOption, CC1Option], "Emit">,
+  NegFlag<SetFalse, [], [ClangOption], "Do not emit">,
+  BothFlags<[], [ClangOption],
+            " allocation token IDs and type or allocation-site context in debug info (experimental)">>;
+
 def fallow_runtime_check_skip_hot_cutoff_EQ
     : Joined<["-"], "fallow-runtime-check-skip-hot-cutoff=">,
       Group<f_clang_Group>,

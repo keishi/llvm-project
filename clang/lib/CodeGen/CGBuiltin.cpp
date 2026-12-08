@@ -5298,11 +5298,13 @@ RValue CodeGenFunction::EmitBuiltinExpr(const GlobalDecl GD, unsigned BuiltinID,
   }
 
   case Builtin::BI__builtin_infer_alloc_token: {
-    llvm::MDNode *MDN = buildAllocToken(E);
+    QualType AllocType;
+    llvm::MDNode *MDN = buildAllocToken(E, &AllocType);
     llvm::Value *MDV = MetadataAsValue::get(getLLVMContext(), MDN);
     llvm::Function *F =
         CGM.getIntrinsic(llvm::Intrinsic::alloc_token_id, {IntPtrTy});
     llvm::CallBase *TokenID = Builder.CreateCall(F, MDV);
+    emitAllocTokenDebugType(TokenID, MDN, AllocType, E->getExprLoc());
     return RValue::get(TokenID);
   }
 

@@ -41,6 +41,7 @@
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringExtras.h"
+#include "llvm/IR/AllocationTokenDebugInfo.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/DataLayout.h"
 #include "llvm/IR/DerivedTypes.h"
@@ -833,6 +834,13 @@ GetDISourceLanguageName(const CodeGenModule &CGM) {
   return llvm::DISourceLanguageName(LangTag, LangVersion);
 }
 
+static bool shouldEmitAllocTokenDebugInfo(const CodeGenOptions &CGOpts) {
+  // CodeView emission is not supported; avoid building unused metadata unless
+  // DWARF is also being emitted.
+  return CGOpts.AllocTokenEmitDebugInfo &&
+         (!CGOpts.EmitCodeView || CGOpts.DwarfVersion != 0);
+}
+
 void CGDebugInfo::CreateCompileUnit() {
   SmallString<64> Checksum;
   std::optional<llvm::DIFile::ChecksumKind> CSKind;
@@ -962,6 +970,12 @@ void CGDebugInfo::CreateCompileUnit() {
       CGOpts.DwarfDebugFlags, RuntimeVers, CGOpts.SplitDwarfFile, EmissionKind,
       DwoId, CGOpts.SplitDwarfInlining, CGOpts.DebugInfoForProfiling,
       NameTableKind, CGOpts.DebugRangesBaseAddress, remapDIPath(Sysroot), SDK);
+
+  if (shouldEmitAllocTokenDebugInfo(CGOpts) &&
+      EmissionKind == llvm::DICompileUnit::FullDebug)
+    CGM.getModule()
+        .getOrInsertNamedMetadata(llvm::AllocationTokenEnabledMD)
+        ->addOperand(llvm::MDNode::get(CGM.getLLVMContext(), {TheCU}));
 }
 
 llvm::DIType *CGDebugInfo::CreateType(const BuiltinType *BT) {
@@ -3203,6 +3217,20 @@ void CGDebugInfo::addHeapAllocSiteMetadata(llvm::CallBase *CI,
     node = getOrCreateType(AllocatedTy, getOrCreateFile(Loc));
 
   CI->setMetadata("heapallocsite", node);
+}
+
+void CGDebugInfo::addAllocTokenTypeMetadata(llvm::CallBase *CI,
+                                            QualType AllocatedTy,
+                                            SourceLocation Loc) {
+  if (!shouldEmitAllocTokenDebugInfo(CGM.getCodeGenOpts()) || !TheCU ||
+      TheCU->getEmissionKind() != llvm::DICompileUnit::FullDebug ||
+      AllocatedTy.isNull())
+    return;
+  QualType CanonTy = AllocatedTy.getCanonicalType().getUnqualifiedType();
+  if (CanonTy->isVoidType())
+    return;
+  if (llvm::DIType *Ty = getOrCreateType(CanonTy, getOrCreateFile(Loc)))
+    CI->setMetadata(llvm::LLVMContext::MD_dbg_alloc_token_type, Ty);
 }
 
 void CGDebugInfo::completeType(const EnumDecl *ED) {

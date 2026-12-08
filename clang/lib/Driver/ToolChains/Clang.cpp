@@ -8398,6 +8398,9 @@ void Clang::ConstructJob(Compilation &C, const JobAction &JA,
   SanitizeArgs.addArgs(TC, Args, CmdArgs, InputType);
 
   Args.AddLastArg(CmdArgs, options::OPT_falloc_token_max_EQ);
+  if (Args.hasFlag(options::OPT_falloc_token_emit_debug_info,
+                   options::OPT_fno_alloc_token_emit_debug_info, false))
+    CmdArgs.push_back("-falloc-token-emit-debug-info");
 
 #if CLANG_ENABLE_CIR
   // Forward -mmlir arguments to to the MLIR option parser.

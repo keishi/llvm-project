@@ -3520,11 +3520,17 @@ public:
 
   /// Build metadata used by the AllocToken instrumentation.
   llvm::MDNode *buildAllocToken(QualType AllocType);
+  /// Attach debug type metadata for an allocation-token operation when type
+  /// inference produced a nonempty type name.
+  void emitAllocTokenDebugType(llvm::CallBase *CB, llvm::MDNode *AllocTokenMD,
+                               QualType AllocType, SourceLocation Loc);
   /// Emit and set additional metadata used by the AllocToken instrumentation.
-  void EmitAllocToken(llvm::CallBase *CB, QualType AllocType);
+  void EmitAllocToken(llvm::CallBase *CB, QualType AllocType,
+                      SourceLocation Loc);
   /// Build additional metadata used by the AllocToken instrumentation,
   /// inferring the type from an allocation call expression.
-  llvm::MDNode *buildAllocToken(const CallExpr *E);
+  llvm::MDNode *buildAllocToken(const CallExpr *E,
+                                QualType *OutAllocType = nullptr);
   /// Emit and set additional metadata used by the AllocToken instrumentation,
   /// inferring the type from an allocation call expression.
   void EmitAllocToken(llvm::CallBase *CB, const CallExpr *E);

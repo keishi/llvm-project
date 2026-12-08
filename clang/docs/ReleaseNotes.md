@@ -459,6 +459,11 @@ documentation](CIR/index.md) for more information regarding ClangIR's status and
 
 ### New Compiler Flags
 
+- Added `-falloc-token-emit-debug-info` to record allocation token IDs in
+  DWARF for all token modes, carrying allocated debug type references and
+  (for context- and site-dependent modes or failed inference) source and inline
+  context.
+
 - Added `--[no-]offload-embed-virtual-arch` for device offloading, which
   controls whether the virtual architecture code is embedded alongside native
   code compiled for a real architecture. It is on by default for SYCL. For
